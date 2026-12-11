@@ -1,0 +1,1577 @@
+]633;E;echo "=== OLLAMA LIST ===";cc5f39dd-aad6-4fd1-999c-2a826284e2e8]633;C=== OLLAMA LIST ===
+Command 'ollama' not found, but can be installed with:
+sudo snap install ollama
+
+=== BACKEND .ENV ===
+Brak pliku backend/.env
+
+=== SOURCE FILES ===
+
+==================== backend/src/features/autorisation-parentale/autorisation.routes.ts ====================
+import { Router, type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
+import pdfParse from 'pdf-parse/lib/pdf-parse.js';
+import { PDFDocument, PDFTextField } from 'pdf-lib';
+import { OLLAMA_MODEL, prevaliderTexte, resultatDemo, type DonneesAttendues } from './ollama.service.js';
+import { creer, supprimer } from './autorisation.store.js';
+import { genererModeleAutorisationBytes } from './templateAutorisation.js';
+import type { PreStatutIA, ResultatPreValidation, SourceIA } from './types.js';
+
+export const routerAutorisations = Router();
+
+const TAILLE_MAX_OCTETS = 5 * 1024 * 1024; // 5 Mo
+const SEUIL_TEXTE_MIN = 20; // en dessous : scan/image sans couche texte exploitable
+
+const upload = multer({
+  storage: multer.memoryStorage(), // démo : le PDF reste en mémoire, rien n'est écrit sur disque
+  limits: { fileSize: TAILLE_MAX_OCTETS, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype === 'application/pdf' || file.originalname.toLowerCase().endsWith('.pdf')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Format non supporté : déposez un fichier PDF.'));
+    }
+  },
+});
+
+function parseId(brut: unknown): number | null {
+  const n = Number(brut);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function repondreErreur(res: Response, status: number, message: string): void {
+  res.status(status).json({ error: message });
+}
+
+async function extraireTextePdf(buffer: Buffer): Promise<string> {
+  // pdf.js 1.10 (bundlé dans pdf-parse) exige un Uint8Array « pur » : un Buffer Node
+  // peut décaler la lecture de la table xref (« bad XRef entry »).
+  const data = await pdfParse(new Uint8Array(buffer));
+  return data.text ?? '';
+}
+
+// Libellés français des champs du modèle (templateAutorisation.ts) : ils donnent au modèle
+// des repères sémantiques clairs (« Date de signature » vs « Date de naissance de l'enfant »).
+const LIBELLES_CHAMPS: Record<string, string> = {
+  nom_tuteur: 'Nom du tuteur (responsable légal)',
+  adresse_tuteur: 'Adresse du tuteur',
+  telephone_tuteur: 'Téléphone du tuteur',
+  nom_enfant: "Nom de l'enfant",
+  date_naissance_enfant: "Date de naissance de l'enfant",
+  fait_a: 'Lieu de signature (fait à)',
+  date_signature: 'Date de signature',
+};
+
+// pdf.js 1.10 n'extrait PAS les valeurs des champs AcroForm (elles vivent dans les
+// widgets /V, pas dans le contenu de page) : on les relit via pdf-lib pour que le
+// modèle IA voie un PDF « rempli » comme un PDF « tapé à la main ».
+async function extraireChampsAcroForm(buffer: Buffer): Promise<{ texte: string; valeurs: Record<string, string> }> {
+  try {
+    const doc = await PDFDocument.load(new Uint8Array(buffer), { ignoreEncryption: true });
+    const form = doc.getForm();
+    const lignes: string[] = [];
+    const valeurs: Record<string, string> = {};
+    for (const field of form.getFields()) {
+      if (field instanceof PDFTextField) {
+        const nom = field.getName();
+        const valeur = (field.getText() ?? '').trim();
+        valeurs[nom] = valeur;
+        // On émet TOUS les champs, même vides (« (champ vide) ») : le modèle voit
+        // explicitement quels champs du formulaire n'ont pas été remplis.
+        lignes.push(`${LIBELLES_CHAMPS[nom] ?? nom} : ${valeur !== '' ? valeur : '(champ vide)'}`);
+      }
+    }
+    return { texte: lignes.join('\n'), valeurs };
+  } catch {
+    return { texte: '', valeurs: {} }; // PDF sans formulaire : on garde le texte de page
+  }
+}
+
+// POST /api/autorisations/upload — réception du PDF (multer), extraction du texte
+// (pdf-parse + champs AcroForm via pdf-lib), pré-validation IA (Ollama), retour du résultat.
+routerAutorisations.post(
+  '/upload',
+  (req: Request, res: Response, next: NextFunction) => {
+    upload.single('file')(req, res, (err?: unknown) => {
+      if (err) {
+        const message =
+          err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE'
+            ? 'Fichier trop volumineux : 5 Mo maximum.'
+            : err instanceof Error
+              ? err.message
+              : 'Téléversement invalide.';
+        repondreErreur(res, 400, message);
+        return;
+      }
+      next();
+    });
+  },
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      if (!req.file) {
+        repondreErreur(res, 400, 'Aucun fichier reçu : le champ « file » est attendu.');
+        return;
+      }
+
+      // Données attendues envoyées par le formulaire (champs « dossier » de la section 02).
+      const adhesionId = parseId(req.body?.adhesionId) ?? 1;
+      const attendu: DonneesAttendues = {
+        tuteur: String(req.body?.tuteurAttendu ?? '').trim() || undefined,
+        enfant: String(req.body?.enfantAttendu ?? '').trim() || undefined,
+        lieu: String(req.body?.lieuAttendu ?? '').trim() || undefined,
+      };
+
+      let texte = '';
+      let valeursForm: Record<string, string> = {};
+      try {
+        const [textePage, form] = await Promise.all([
+          extraireTextePdf(req.file.buffer),
+          extraireChampsAcroForm(req.file.buffer),
+        ]);
+        valeursForm = form.valeurs;
+        texte = [form.texte, textePage].filter((s) => s.trim() !== '').join('\n');
+      } catch {
+        repondreErreur(res, 422, 'Impossible de lire ce PDF : le fichier est peut-être corrompu.');
+        return;
+      }
+
+      // La date de naissance de l'enfant n'intervient dans aucun des 4 contrôles :
+      // on retire ses lignes du texte envoyé à l'IA (évite la confusion avec la date de signature).
+      const textePourIA = texte
+        .split('\n')
+        .filter((l) => !/naissance/i.test(l))
+        .join('\n')
+        .trim();
+
+      let preStatut: PreStatutIA;
+      let resultatIA: ResultatPreValidation | null = null;
+      let sourceIA: SourceIA;
+
+      if (textePourIA.length < SEUIL_TEXTE_MIN) {
+        // Scan / image sans couche texte : on saute Ollama, vérification manuelle directe.
+        preStatut = 'A_VERIFIER_MANUELLEMENT';
+        sourceIA = 'scan-sans-texte';
+      } else {
+        const { resultat, source } = await prevaliderTexte(textePourIA, attendu);
+        resultatIA = { ...resultat };
+
+        // Filet de sécurité DÉTERMINISTE (indépendant du modèle, qui peut être trop conciliant) :
+        // on AND le résultat du modèle avec une vérification textuelle des 4 contrôles.
+        const heuristique = resultatDemo(textePourIA, attendu);
+        const cles = ['tuteurOk', 'enfantOk', 'dateOk', 'lieuOk'] as const;
+        let corrige = false;
+        for (const cle of cles) {
+          if (resultatIA[cle] && !heuristique[cle]) {
+            resultatIA[cle] = false;
+            corrige = true;
+          }
+        }
+
+        // Garde-fou formulaire (AcroForm) : un champ vide vaut faux quoi qu'en dise le modèle.
+        const champsVides: Array<[cle: (typeof cles)[number], champ: string, libelle: string]> = [
+          ['tuteurOk', 'nom_tuteur', 'nom du tuteur'],
+          ['enfantOk', 'nom_enfant', "nom de l'enfant"],
+          ['dateOk', 'date_signature', 'date de signature'],
+          ['lieuOk', 'fait_a', 'lieu de signature'],
+        ];
+        const vides: string[] = [];
+        if (Object.keys(valeursForm).length > 0) {
+          for (const [cle, champ, libelle] of champsVides) {
+            if (resultatIA[cle] && !valeursForm[champ]?.trim()) {
+              resultatIA[cle] = false;
+              corrige = true;
+              vides.push(libelle);
+            }
+          }
+        }
+
+        if (corrige) {
+          resultatIA.raison = [
+            heuristique.raison,
+            vides.length > 0 ? `Champ(s) vide(s) du formulaire : ${vides.join(', ')}.` : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+        }
+
+        preStatut =
+          resultatIA.tuteurOk && resultatIA.enfantOk && resultatIA.dateOk && resultatIA.lieuOk
+            ? 'PRE_VALIDE'
+            : 'A_VERIFIER_MANUELLEMENT';
+        sourceIA = source;
+      }
+
+      const enregistrement = creer({
+        adhesionId,
+        nomFichier: req.file.originalname,
+        dateDepot: new Date().toISOString(),
+        statutValidation: 'EN_ATTENTE',
+        preStatut,
+        resultatIA,
+      });
+
+      // RGPD : on ne journalise jamais le contenu du document, seulement des métadonnées.
+      console.log(
+        `[autorisations] #${enregistrement.id} « ${enregistrement.nomFichier} » — ` +
+          `${textePourIA.length} caractère(s) extrait(s), preStatut=${preStatut}, sourceIA=${sourceIA}`,
+      );
+
+      res.status(201).json({
+        autorisation: enregistrement,
+        meta: { sourceIA, modele: OLLAMA_MODEL, caracteresExtraits: textePourIA.length },
+      });
+    } catch (err) {
+      next(err);
+    }
+  },
+);
+
+// GET /api/autorisations/modele — modèle PDF vierge à remplir et signer (généré par pdf-lib,
+// avec champs AcroForm remplissables : nom_tuteur, nom_enfant, fait_a, date_signature…).
+routerAutorisations.get('/modele', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const octets = await genererModeleAutorisationBytes();
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename*=UTF-8''${encodeURIComponent('Modele-Autorisation-Parentale.pdf')}`,
+    );
+    res.send(Buffer.from(octets));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/autorisations/:id — l'adhérent « refait » son dépôt (bouton « Choisir un autre fichier »).
+routerAutorisations.delete('/:id', (req: Request, res: Response) => {
+  const id = parseId(req.params.id);
+  if (id === null) {
+    repondreErreur(res, 400, 'Identifiant invalide.');
+    return;
+  }
+  if (!supprimer(id)) {
+    repondreErreur(res, 404, 'Autorisation introuvable.');
+    return;
+  }
+  res.json({ ok: true });
+});
+
+==================== backend/src/features/autorisation-parentale/autorisation.store.ts ====================
+import type { AutorisationParentale } from './types.js';
+
+// Stockage 100 % en mémoire (démo) : aucune base, aucun fichier sur disque.
+// Pour la production, remplacer par Prisma (voir backend/prisma/schema.prisma).
+
+let seq = 0;
+const enregistrements = new Map<number, AutorisationParentale>();
+
+export function creer(donnees: Omit<AutorisationParentale, 'id'>): AutorisationParentale {
+  seq += 1;
+  const enregistrement: AutorisationParentale = { id: seq, ...donnees };
+  enregistrements.set(enregistrement.id, enregistrement);
+  return enregistrement;
+}
+
+export function supprimer(id: number): boolean {
+  return enregistrements.delete(id);
+}
+
+==================== backend/src/features/autorisation-parentale/ollama.service.ts ====================
+import type { ResultatPreValidation } from './types.js';
+
+export const OLLAMA_URL = (process.env.OLLAMA_URL ?? 'http://127.0.0.1:11434').replace(/\/+$/, '');
+export const OLLAMA_MODEL = process.env.OLLAMA_MODEL ?? 'qwen2.5:1.5b';
+
+// DEMO_FALLBACK=true : si Ollama est injoignable (présentation live sans conteneur),
+// renvoyer des résultats de démonstration réalistes calculés à partir du texte extrait.
+const DEMO_FALLBACK = (process.env.DEMO_FALLBACK ?? 'true').toLowerCase() === 'true';
+const TIMEOUT_MS = Number.parseInt(process.env.OLLAMA_TIMEOUT_MS ?? '45000', 10);
+
+export function demoFallbackActif(): boolean {
+  return DEMO_FALLBACK;
+}
+
+export interface DonneesAttendues {
+  tuteur?: string;
+  enfant?: string;
+  lieu?: string;
+}
+
+export type SourceIAOllama = 'ollama' | 'demo-fallback';
+
+// Schéma JSON imposé à Ollama (sortie structurée garantie).
+const SCHEMA_JSON = {
+  type: 'object',
+  properties: {
+    tuteurOk: { type: 'boolean' },
+    enfantOk: { type: 'boolean' },
+    dateOk: { type: 'boolean' },
+    lieuOk: { type: 'boolean' },
+    raison: { type: 'string' },
+  },
+  required: ['tuteurOk', 'enfantOk', 'dateOk', 'lieuOk', 'raison'],
+  additionalProperties: false,
+} as const;
+
+const PROMPT_SYSTEME = [
+  "Tu es un vérificateur strict d'autorisations parentales pour une association loi 1901. Tu réponds en français.",
+  "On te fournit le texte extrait d'un PDF d'autorisation parentale et, si elles sont connues, les données attendues du dossier d'adhésion (tuteur, enfant, lieu).",
+  'Réponds UNIQUEMENT avec un objet JSON valide (aucun texte autour) contenant exactement les champs :',
+  'tuteurOk (true UNIQUEMENT si un nom de tuteur / responsable légal est explicitement présent dans le texte — et identique au tuteur attendu si fourni),',
+  "enfantOk (true UNIQUEMENT si le nom de l'enfant est explicitement présent — et identique à l'enfant attendu si fourni),",
+  "dateOk (true si une date de SIGNATURE complète est présente, ex. « Fait à Brest, le 08/12/2026 » ou « Date de signature : 08/12/2026 » — la date de naissance de l'enfant ne compte PAS pour dateOk),",
+  'lieuOk (true si un lieu de signature est présent, ex. « Fait à Brest » ou « Lieu de signature (fait à) : Brest » — et identique au lieu attendu si fourni),',
+  'raison (explication courte en français : liste précisément les éléments manquants ou non conformes).',
+  "Quand le PDF est un formulaire rempli électroniquement, ses champs apparaissent sous la forme « Libellé : valeur » ; un champ non rempli porte « (champ vide) » et NE compte pas.",
+  "Les étiquettes du document (titres, intitulés de champs) sont toujours présentes, même vides : ne mets true que si une VALEUR est réellement remplie derrière.",
+  "Les noms peuvent être écrits « Prénom Nom » ou « NOM Prénom » (ex. « DUPONT Jean » = « Jean Dupont ») : mêmes mots = même personne.",
+  "Dès qu'un élément manque, est vide, est illisible ou ne correspond pas aux données attendues, mets le booléen correspondant à false.",
+].join(' ');
+
+function normaliser(s: string): string {
+  return s
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+// Vrai si tous les mots du nom attendu sont présents dans le texte normalisé,
+// quel que soit l'ordre (« DUPONT Jean » vaut « Jean Dupont »).
+function texteContientNom(texteNorm: string, nom: string): boolean {
+  const tokens = normaliser(nom).split(/\s+/).filter(Boolean);
+  return tokens.length > 0 && tokens.every((t) => texteNorm.includes(t));
+}
+
+function extraireResultatJson(brut: string): ResultatPreValidation {
+  const match = /\{[\s\S]*\}/.exec(brut);
+  if (!match) throw new Error("La réponse d'Ollama ne contient aucun objet JSON.");
+  const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+  return {
+    tuteurOk: parsed.tuteurOk === true,
+    enfantOk: parsed.enfantOk === true,
+    dateOk: parsed.dateOk === true,
+    lieuOk: parsed.lieuOk === true,
+    raison:
+      typeof parsed.raison === 'string' && parsed.raison.trim() !== ''
+        ? parsed.raison
+        : "Réponse de l'IA inexploitable : raison absente.",
+  };
+}
+
+/**
+ * Pré-valide le texte extrait d'un PDF via l'API REST d'Ollama (/api/chat, sortie JSON structurée).
+ * En cas d'indisponibilité et si DEMO_FALLBACK=true, renvoie un résultat de démonstration heuristique.
+ */
+export async function prevaliderTexte(
+  texte: string,
+  attendu: DonneesAttendues,
+): Promise<{ resultat: ResultatPreValidation; source: SourceIAOllama }> {
+  try {
+    const res = await fetch(`${OLLAMA_URL}/api/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+      body: JSON.stringify({
+        model: OLLAMA_MODEL,
+        stream: false,
+        options: { temperature: 0 },
+        format: SCHEMA_JSON,
+        messages: [
+          { role: 'system', content: PROMPT_SYSTEME },
+          {
+            role: 'user',
+            content: [
+              "Données attendues du dossier d'adhésion :",
+              `- Tuteur attendu : ${attendu.tuteur ?? 'non précisé'}`,
+              `- Enfant attendu : ${attendu.enfant ?? 'non précisé'}`,
+              `- Lieu attendu : ${attendu.lieu ?? 'non précisé'}`,
+              '',
+              'Texte extrait du PDF :',
+              texte.slice(0, 6000),
+            ].join('\n'),
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Ollama a répondu HTTP ${res.status} : ${await res.text().catch(() => '')}`);
+    }
+    const data = (await res.json()) as { message?: { content?: string } };
+    const contenu = data.message?.content ?? '';
+    return { resultat: extraireResultatJson(contenu), source: 'ollama' };
+  } catch (err) {
+    if (DEMO_FALLBACK) {
+      return { resultat: resultatDemo(texte, attendu), source: 'demo-fallback' };
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `Ollama est indisponible (${OLLAMA_URL}, modèle ${OLLAMA_MODEL}) : pré-validation IA impossible. ${detail}`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Résultat de démonstration (DEMO_FALLBACK) : heuristiques reproductibles sur le
+// texte extrait, pour que la présentation fonctionne même sans conteneur Ollama.
+// ---------------------------------------------------------------------------
+
+const REGEX_DATE =
+  /\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b|\ble\s+\d{1,2}\s+(?:janvier|février|mars|avril|mai|juin|juillet|août|septembre|octobre|novembre|décembre)\s+\d{4}/i;
+const REGEX_LIEU = /fait\s+à\s+([A-Za-zÀ-ÖØ-öø-ÿ'’\-]+)/i;
+const REGEX_TUTEUR_PRESENT = /responsable\s+l[ée]gal|je\s+soussign|parent\s+tuteur|\btuteur\b/i;
+const REGEX_ENFANT_PRESENT = /enfant|mon\s+fils|ma\s+fille|fils\s+mineur/i;
+const REGEX_NOM_ENFANT =
+  /(?:autorise\s+(?:mon\s+fils\s+|ma\s+fille\s+|l'enfant\s+)?|enfant\s+(?:mineur\s+)?:?\s*)([A-ZÀ-ÖØ-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+(?:\s+[A-ZÀ-ÖØ-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+)+)/;
+const REGEX_NOM_TUTEUR =
+  /(?:responsable\s+l[ée]gal|soussign[ée])(?:\s*:?\s*|\s+)\s*(?:M\.|Mme|Mme\.)?\s*([A-ZÀ-ÖØ-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+(?:\s+[A-ZÀ-ÖØ-ÿ][A-Za-zÀ-ÖØ-öø-ÿ'’\-]+)+)/i;
+
+export function resultatDemo(texte: string, attendu: DonneesAttendues): ResultatPreValidation {
+  const texteNorm = normaliser(texte);
+  const details: string[] = [];
+
+  // Nom réellement saisi, soit en texte libre (« autorise ... Thomas Martin »), soit
+  // dans un champ de formulaire (« Nom de l'enfant : MARTIN Thomas »).
+  const valeurChamp = (libelle: string): string | undefined => {
+    const brut = new RegExp(`${libelle}[^:]*:\\s*([^(\\n]+)`, 'i').exec(texte)?.[1]?.trim();
+    return brut && !/champ vide/i.test(brut) ? brut : undefined;
+  };
+  const nomTuteurTrouve = valeurChamp('nom du tuteur') ?? REGEX_NOM_TUTEUR.exec(texte)?.[1];
+  const nomEnfantTrouve = valeurChamp("nom de l'enfant") ?? REGEX_NOM_ENFANT.exec(texte)?.[1];
+
+  let tuteurOk: boolean;
+  if (attendu.tuteur) {
+    tuteurOk = texteContientNom(texteNorm, attendu.tuteur);
+    if (!tuteurOk) {
+      details.push(
+        nomTuteurTrouve
+          ? `le nom du tuteur indiqué (${nomTuteurTrouve}) ne correspond pas au tuteur attendu (${attendu.tuteur})`
+          : `le nom du tuteur attendu (${attendu.tuteur}) est absent du document`,
+      );
+    }
+  } else {
+    tuteurOk = REGEX_TUTEUR_PRESENT.test(texte);
+    if (!tuteurOk) details.push("aucun nom de tuteur / responsable légal n'est mentionné");
+  }
+
+  let enfantOk: boolean;
+  if (attendu.enfant) {
+    enfantOk = texteContientNom(texteNorm, attendu.enfant);
+    if (!enfantOk) {
+      details.push(
+        nomEnfantTrouve
+          ? `le nom de l'enfant indiqué (${nomEnfantTrouve}) ne correspond pas à l'adhérent attendu (${attendu.enfant})`
+          : `le nom de l'enfant attendu (${attendu.enfant}) est absent du document`,
+      );
+    }
+  } else {
+    enfantOk = REGEX_ENFANT_PRESENT.test(texte);
+    if (!enfantOk) details.push("aucun nom d'enfant n'est mentionné");
+  }
+
+  // La date de naissance de l'enfant (champ « date_naissance_enfant ») ne compte PAS
+  // comme date de signature : on l'exclut avant de chercher une date.
+  const texteSansNaissance = texte
+    .split('\n')
+    .filter((l) => !/naissance/i.test(l))
+    .join('\n');
+  const dateOk = REGEX_DATE.test(texteSansNaissance);
+  if (!dateOk) details.push('la date de signature est absente ou illisible');
+
+  let lieuOk: boolean;
+  const lieuForm = /lieu de signature[^:]*:\s*([A-Za-zÀ-ÖØ-öø-ÿ'’\-]+)/i.exec(texte)?.[1] ?? '';
+  const lieuTrouve = (REGEX_LIEU.exec(texte)?.[1] ?? lieuForm).trim();
+  if (attendu.lieu) {
+    lieuOk = lieuTrouve !== '' && normaliser(lieuTrouve).includes(normaliser(attendu.lieu));
+    if (!lieuOk) {
+      details.push(
+        lieuTrouve !== ''
+          ? `le lieu indiqué (${lieuTrouve}) ne correspond pas au lieu attendu (${attendu.lieu})`
+          : `le lieu attendu (${attendu.lieu}) est absent du document (aucun « Fait à … »)`,
+      );
+    }
+  } else {
+    lieuOk = lieuTrouve !== '';
+    if (!lieuOk) details.push("aucun lieu de signature (« Fait à … ») n'est mentionné");
+  }
+
+  const toutOk = tuteurOk && enfantOk && dateOk && lieuOk;
+  const raison = toutOk
+    ? "Tous les éléments requis sont présents et conformes au dossier d'adhésion."
+    : `Document incomplet ou non conforme : ${details.join(' ; ')}.`;
+
+  return { tuteurOk, enfantOk, dateOk, lieuOk, raison };
+}
+
+==================== backend/src/features/autorisation-parentale/templateAutorisation.ts ====================
+import fs from 'node:fs';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+
+// Construit le modèle d'autorisation parentale (A4, champs AcroForm remplissables).
+async function construireDocumentModele(): Promise<PDFDocument> {
+  const pdfDoc = await PDFDocument.create();
+  const page = pdfDoc.addPage([595.28, 841.89]); // A4
+  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const form = pdfDoc.getForm();
+
+  const textColor = rgb(0.12, 0.14, 0.18);
+  const mutedColor = rgb(0.4, 0.45, 0.52);
+  const fieldBg = rgb(0.96, 0.98, 1);
+  const fieldBorder = rgb(0.55, 0.65, 0.8);
+
+  // Nagłówek
+  page.drawText('AUTORISATION PARENTALE', {
+    x: 55,
+    y: 775,
+    size: 18,
+    font: boldFont,
+    color: textColor,
+  });
+  page.drawText("Participation d'un adhérent mineur aux activités de l'association", {
+    x: 55,
+    y: 755,
+    size: 11,
+    font,
+    color: mutedColor,
+  });
+  page.drawLine({
+    start: { x: 55, y: 742 },
+    end: { x: 540, y: 742 },
+    thickness: 1,
+    color: rgb(0.8, 0.84, 0.9),
+  });
+
+  // Pomocnik do rysowania etykiety + interaktywnego pola AcroForm
+  const addField = (label: string, fieldName: string, y: number, width = 280) => {
+    page.drawText(label, { x: 55, y: y + 5, size: 11, font: boldFont, color: textColor });
+    const field = form.createTextField(fieldName);
+    field.addToPage(page, {
+      x: 260,
+      y,
+      width,
+      height: 22,
+      borderWidth: 1,
+      borderColor: fieldBorder,
+      backgroundColor: fieldBg,
+    });
+    field.setFontSize(11);
+  };
+
+  addField('Responsable légal (Nom et Prénom) :', 'nom_tuteur', 695);
+  addField('Adresse complète :', 'adresse_tuteur', 660);
+  addField('Téléphone :', 'telephone_tuteur', 625, 180);
+  addField('Enfant mineur (Nom et Prénom) :', 'nom_enfant', 580);
+  addField("Date de naissance de l'enfant :", 'date_naissance_enfant', 545, 140);
+
+  // Treść oświadczenia
+  const legalLines = [
+    "Je soussigné(e), responsable légal(e) désigné(e) ci-dessus, déclare autoriser l'enfant",
+    "mineur nommé ci-dessus à adhérer et à participer pleinement aux activités de loisir",
+    "organisées par l'association pour la saison en cours.",
+    '',
+    "J'atteste avoir pris connaissance du règlement intérieur de l'association et autorise",
+    'les responsables encadrants à prendre, le cas échéant, toutes les mesures utiles',
+    "en cas d'urgence médicale.",
+  ];
+
+  let textY = 495;
+  for (const line of legalLines) {
+    if (line) {
+      page.drawText(line, { x: 55, y: textY, size: 10.5, font, color: textColor });
+    }
+    textY -= 18;
+  }
+
+  // Miejsce i data podpisu
+  addField('Fait à (Ville) :', 'fait_a', 325, 200);
+  addField('Date (JJ/MM/AAAA) :', 'date_signature', 290, 140);
+
+  // Ramka na podpis (działa przy wydruku i przy podpisie w Acrobat Readerze)
+  page.drawText('Signature du responsable légal :', {
+    x: 55,
+    y: 245,
+    size: 11,
+    font: boldFont,
+    color: textColor,
+  });
+  page.drawRectangle({
+    x: 55,
+    y: 165,
+    width: 260,
+    height: 70,
+    borderWidth: 1,
+    borderColor: fieldBorder,
+    color: rgb(0.99, 0.99, 1),
+  });
+
+  return pdfDoc;
+}
+
+// Variante « fichier » (CLI / génération hors ligne) : écrit le PDF sur disque.
+export async function generateAutorisationTemplate(outputPath: string): Promise<void> {
+  const pdfDoc = await construireDocumentModele();
+  const pdfBytes = await pdfDoc.save();
+  fs.writeFileSync(outputPath, pdfBytes);
+}
+
+// Variante « API » : renvoie les octets du modèle (utilisée par GET /api/autorisations/modele,
+// servi directement au navigateur via le bouton « Télécharger le PDF »).
+export async function genererModeleAutorisationBytes(): Promise<Uint8Array> {
+  const pdfDoc = await construireDocumentModele();
+  return pdfDoc.save();
+}
+==================== backend/src/features/autorisation-parentale/types.ts ====================
+// Contrat de données du module « Autorisation parentale & pré-validation IA ».
+// Maintenir ce fichier synchronisé avec
+// frontend/src/features/autorisation-parentale/types.ts (module volontairement autonome).
+
+export type StatutDemande = 'EN_ATTENTE' | 'VALIDEE' | 'REFUSEE';
+
+export type PreStatutIA = 'PRE_VALIDE' | 'A_VERIFIER_MANUELLEMENT';
+
+export interface ResultatPreValidation {
+  tuteurOk: boolean;
+  enfantOk: boolean;
+  dateOk: boolean;
+  lieuOk: boolean;
+  raison: string;
+}
+
+export interface AutorisationParentale {
+  id: number;
+  adhesionId: number;
+  nomFichier: string;
+  dateDepot: string; // horodatage ISO 8601
+  statutValidation: StatutDemande;
+  preStatut: PreStatutIA;
+  resultatIA: ResultatPreValidation | null; // null si scan sans couche texte ou si l'IA a échoué
+}
+
+export type SourceIA = 'ollama' | 'demo-fallback' | 'scan-sans-texte';
+
+export interface MetaUpload {
+  sourceIA: SourceIA;
+  modele: string;
+  caracteresExtraits: number;
+}
+
+export interface ReponseUpload {
+  autorisation: AutorisationParentale;
+  meta: MetaUpload;
+}
+
+==================== backend/src/server.ts ====================
+import { pathToFileURL } from 'node:url';
+import cors from 'cors';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { routerAutorisations } from './features/autorisation-parentale/autorisation.routes.js';
+import {
+  OLLAMA_MODEL,
+  OLLAMA_URL,
+  demoFallbackActif,
+} from './features/autorisation-parentale/ollama.service.js';
+
+const app = express();
+app.disable('x-powered-by');
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+app.use('/api/autorisations', routerAutorisations);
+
+app.use((_req: Request, res: Response) => {
+  res.status(404).json({ error: 'Route introuvable.' });
+});
+
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('[assoapp] erreur interne :', err);
+  res.status(500).json({ error: 'Erreur interne du serveur.' });
+});
+
+export default app;
+
+// N'écoute que si le fichier est exécuté directement (node dist/server.js / tsx src/server.ts),
+// ce qui permet de l'importer dans des tests sans ouvrir de port.
+const estPrincipal = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (estPrincipal) {
+  const PORT = Number.parseInt(process.env.PORT ?? '4000', 10);
+  app.listen(PORT, () => {
+    console.log(`[assoapp] API démarrée sur http://localhost:${PORT}`);
+    console.log(`[assoapp] Ollama : ${OLLAMA_URL} (modèle « ${OLLAMA_MODEL} ») — DEMO_FALLBACK=${demoFallbackActif()}`);
+  });
+}
+
+==================== backend/src/types/pdf-parse.d.ts ====================
+// Déclaration de types pour le point d'entrée interne de pdf-parse@1.
+// On importe volontairement 'pdf-parse/lib/pdf-parse.js' (et non 'pdf-parse')
+// car index.js de pdf-parse exécute un mode debug (lecture d'un fichier de test)
+// lorsque module.parent est indéfini, ce qui crash sous ESM.
+declare module 'pdf-parse/lib/pdf-parse.js' {
+  interface PdfParseData {
+    numpages: number;
+    numrender: number;
+    info: Record<string, unknown>;
+    metadata: unknown;
+    version: string;
+    text: string;
+  }
+
+  interface PdfParseOptions {
+    max?: number;
+    version?: string;
+  }
+
+  function pdfParse(dataBuffer: Buffer | Uint8Array, options?: PdfParseOptions): Promise<PdfParseData>;
+
+  export = pdfParse;
+}
+
+==================== frontend/src/App.tsx ====================
+import AutorisationFeaturePage from './features/autorisation-parentale/AutorisationFeaturePage';
+
+export default function App() {
+  return <AutorisationFeaturePage />;
+}
+
+==================== frontend/src/features/autorisation-parentale/api.ts ====================
+import type { ReponseUpload } from './types';
+
+async function fetchJson<T>(entree: RequestInfo | URL, init?: RequestInit): Promise<T> {
+  const res = await fetch(entree, init);
+  if (!res.ok) {
+    let message = `Erreur HTTP ${res.status}`;
+    try {
+      const corps = (await res.json()) as { error?: string };
+      if (corps.error) message = corps.error;
+    } catch {
+      // réponse non JSON : on garde le message HTTP générique
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as T;
+}
+
+export interface DonneesAttenduesForm {
+  tuteur: string;
+  enfant: string;
+}
+
+export function uploaderAutorisation(
+  fichier: File,
+  attendu: DonneesAttenduesForm,
+  adhesionId = 1,
+): Promise<ReponseUpload> {
+  const form = new FormData();
+  form.append('file', fichier);
+  form.append('adhesionId', String(adhesionId));
+  if (attendu.tuteur.trim() !== '') form.append('tuteurAttendu', attendu.tuteur.trim());
+  if (attendu.enfant.trim() !== '') form.append('enfantAttendu', attendu.enfant.trim());
+  return fetchJson<ReponseUpload>('/api/autorisations/upload', { method: 'POST', body: form });
+}
+
+export function supprimerAutorisation(id: number): Promise<{ ok: boolean }> {
+  return fetchJson<{ ok: boolean }>(`/api/autorisations/${id}`, { method: 'DELETE' });
+}
+
+export function urlModelePdf(): string {
+  return '/api/autorisations/modele';
+}
+
+==================== frontend/src/features/autorisation-parentale/AutorisationFeaturePage.tsx ====================
+import { useState } from 'react';
+import AutorisationUploadCard from './components/AutorisationUploadCard';
+import SectionInfosGenerales from './components/SectionInfosGenerales';
+import { calculerAgeDepuisJJMMAAAA } from './utils';
+
+// Page unique, fidèle aux maquettes figma/Création de compte*.png :
+// colonne blanche à gauche (logo AssoApp, sections numérotées 01/02/03, CTA bleu nuit
+// #1E3A8A, « © 2026 CodeTech »), panneau bleu nuit plein hauteur à droite.
+// La date de naissance saisie en section 01 décide si l'adhérent est mineur (< 18 ans) :
+// seule la maquette avec autorisation parentale (Création de compte.png) s'affiche alors,
+// sinon on retombe sur la maquette (1) sans section « Autorisation parentale ».
+export default function AutorisationFeaturePage() {
+  const [dateNaissance, setDateNaissance] = useState('');
+
+  const age = calculerAgeDepuisJJMMAAAA(dateNaissance);
+  const estMineur = age !== null && age < 18;
+  const numeroFinal = estMineur ? '03' : '02';
+
+  return (
+    <div className="min-h-screen bg-white font-sans text-slate-900 antialiased">
+      <main className="mx-auto grid w-full max-w-[1440px] gap-10 px-6 py-8 sm:px-10 lg:grid-cols-[minmax(0,620px)_minmax(0,1fr)] lg:items-start lg:gap-14 lg:px-[60px] lg:py-10">
+        {/* Colonne de gauche : logo + formulaire d'inscription */}
+        <section className="min-w-0">
+          <div className="flex items-center gap-3">
+            <span className="h-[38px] w-[38px] rounded-[10px] bg-brand-900" aria-hidden="true" />
+            <span className="text-[22px] font-extrabold tracking-tight">AssoApp</span>
+          </div>
+
+          <h1 className="mt-10 text-[40px] font-extrabold leading-[1.08] tracking-tight">Inscription</h1>
+          <p className="mt-2 text-[15px] text-slate-600">Inscrivez-vous pour rejoindre votre association.</p>
+
+          <SectionInfosGenerales
+            dateNaissance={dateNaissance}
+            onDateNaissanceChange={setDateNaissance}
+            age={age}
+          />
+          <AutorisationUploadCard mineur={estMineur} numeroFinal={numeroFinal} />
+
+          <p className="mt-10 text-[13px] text-slate-500">© 2026 CodeTech</p>
+        </section>
+
+        {/* Colonne de droite : panneau bleu nuit plein hauteur (maquette Figma) */}
+        <aside className="flex min-h-[300px] flex-col justify-center rounded-[24px] bg-brand-900 p-10 lg:sticky lg:top-10 lg:h-[calc(100vh-80px)] lg:p-14">
+          <h2 className="text-[40px] font-extrabold leading-[1.15] text-white lg:text-[46px]">
+            Rejoindre la vie de l'association
+          </h2>
+          <p className="mt-5 max-w-md text-[16px] leading-relaxed text-blue-100/90">
+            Des adhésions aux décisions, retrouvez tout ce qui fait vivre votre association.
+          </p>
+        </aside>
+      </main>
+    </div>
+  );
+}
+
+==================== frontend/src/features/autorisation-parentale/components/AutorisationUploadCard.tsx ====================
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  CircleCheck,
+  CloudUpload,
+  FileText,
+  LoaderCircle,
+  RotateCcw,
+  Send,
+  TriangleAlert,
+  X,
+} from 'lucide-react';
+import { supprimerAutorisation, uploaderAutorisation, urlModelePdf } from '../api';
+import { BadgePreStatut, BadgeStatut } from './Badges';
+import SectionHeader from './SectionHeader';
+import {
+  boutonClairCls,
+  boutonNavyCls,
+  boutonNavyPetitCls,
+  boutonSecondaireCls,
+  inputCls,
+  labelCls,
+  ligneCls,
+} from './styles';
+import { ELEMENTS_VERIFIES, type ReponseUpload } from '../types';
+
+const TAILLE_MAX_OCTETS = 5 * 1024 * 1024; // 5 Mo
+
+interface Props {
+  /** true si la date de naissance saisie indique un adhérent de moins de 18 ans. */
+  mineur: boolean;
+  /** Numéro de la section « Finaliser l'inscription » : 03 si mineur (section 02 = autorisation), sinon 02. */
+  numeroFinal: string;
+}
+
+// Vue Adhérent du formulaire d'inscription (maquettes figma/Création de compte*.png) :
+// - majeur (ou date non saisie) : pas de section « Autorisation parentale » (maquette (1)) ;
+// - mineur (< 18 ans) : la section « 02 Autorisation parentale » apparaît, marquée « Obligatoire »,
+//   et le CTA « Créer mon compte » exige un PDF pré-validé par l'IA.
+export default function AutorisationUploadCard({ mineur, numeroFinal }: Props) {
+  const [fichier, setFichier] = useState<File | null>(null);
+  const [tuteur, setTuteur] = useState('Jean Dupont');
+  const [enfant, setEnfant] = useState('Lucas Dupont');
+  const [enCours, setEnCours] = useState(false);
+  const [erreur, setErreur] = useState<string | null>(null);
+  const [reponse, setReponse] = useState<ReponseUpload | null>(null);
+  const [envoye, setEnvoye] = useState(false);
+  const [noteInfo, setNoteInfo] = useState<string | null>(null);
+  const [glisser, setGlisser] = useState(false);
+  const [secondesEcoulees, setSecondesEcoulees] = useState(0);
+  const [rgpd, setRgpd] = useState(false);
+  const [cgu, setCgu] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  // Si l'adhérent redevient majeur (date modifiée), on réinitialise la section autorisation.
+  useEffect(() => {
+    if (!mineur) {
+      setFichier(null);
+      setReponse(null);
+      setErreur(null);
+      setNoteInfo(null);
+      if (inputRef.current) inputRef.current.value = '';
+    }
+  }, [mineur]);
+
+  // Chronomètre d'affichage pendant l'analyse IA (effet « live » de la démo).
+  useEffect(() => {
+    if (!enCours) {
+      setSecondesEcoulees(0);
+      return;
+    }
+    const debut = Date.now();
+    const id = window.setInterval(() => setSecondesEcoulees(Math.floor((Date.now() - debut) / 1000)), 250);
+    return () => window.clearInterval(id);
+  }, [enCours]);
+
+  const choisirFichier = useCallback((f: File | null | undefined) => {
+    if (!f) return;
+    if (f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')) {
+      setErreur('Format non supporté : déposez un fichier PDF.');
+      return;
+    }
+    if (f.size > TAILLE_MAX_OCTETS) {
+      setErreur('Fichier trop volumineux : 5 Mo maximum.');
+      return;
+    }
+    setErreur(null);
+    setReponse(null);
+    setEnvoye(false);
+    setNoteInfo(null);
+    setFichier(f);
+  }, []);
+
+  const envoyer = useCallback(async () => {
+    if (enCours) return;
+    if (!fichier) {
+      if (!mineur) {
+        setNoteInfo("Adhérent majeur : aucune autorisation parentale requise, l'inscription peut être finalisée sans PDF.");
+      }
+      return;
+    }
+    setEnCours(true);
+    setErreur(null);
+    setNoteInfo(null);
+    try {
+      const rep = await uploaderAutorisation(fichier, { tuteur, enfant });
+      setReponse(rep);
+    } catch (e) {
+      setErreur(e instanceof Error ? e.message : "Erreur inconnue lors de l'envoi.");
+    } finally {
+      setEnCours(false);
+    }
+  }, [fichier, enCours, mineur, tuteur, enfant]);
+
+  // « Choisir un autre fichier » : on supprime le dépôt juste envoyé puis on réinitialise le formulaire.
+  const recommencer = useCallback(async () => {
+    const id = reponse?.autorisation.id;
+    if (id !== undefined) {
+      try {
+        await supprimerAutorisation(id);
+      } catch {
+        // si la suppression échoue, le document reste visible côté bureau
+      }
+    }
+    setReponse(null);
+    setFichier(null);
+    setErreur(null);
+    setEnvoye(false);
+    if (inputRef.current) inputRef.current.value = '';
+  }, [reponse]);
+
+  const resultat = reponse?.autorisation.resultatIA ?? null;
+  const preValide = reponse?.autorisation.preStatut === 'PRE_VALIDE';
+  const manquants = resultat ? ELEMENTS_VERIFIES.filter((e) => !resultat[e.cle]) : [];
+
+  return (
+    <>
+      {/* 02 — Autorisation parentale : visible uniquement pour un mineur (< 18 ans) */}
+      {mineur && (
+        <section>
+          <SectionHeader
+            numero="02"
+            titre="Autorisation parentale"
+            sousTitre="Joignez le document d'autorisation signé par un parent ou un responsable légal."
+            obligatoire
+          />
+          <div className="mt-4 space-y-3">
+            {/* Ligne « modèle » (maquette Figma) */}
+            <div className={`${ligneCls} justify-between`}>
+              <span className="text-[14px] font-medium text-slate-800">Modèle d'autorisation parentale</span>
+              <a href={urlModelePdf()} download="Modele-Autorisation-Parentale.pdf" className={boutonClairCls}>
+                Télécharger le PDF
+              </a>
+            </div>
+
+            {/* Ligne « choisir un fichier » (maquette Figma) + glisser-déposer */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setGlisser(true);
+              }}
+              onDragLeave={() => setGlisser(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setGlisser(false);
+                choisirFichier(e.dataTransfer.files?.[0]);
+              }}
+              className={`${ligneCls} transition-colors ${
+                glisser ? 'border-dashed border-brand-600 bg-brand-50' : ''
+              }`}
+            >
+              <label className={`${boutonClairCls} cursor-pointer`}>
+                <CloudUpload size={16} />
+                Choisir un fichier
+                <input
+                  ref={inputRef}
+                  type="file"
+                  accept="application/pdf"
+                  className="hidden"
+                  onChange={(e) => choisirFichier(e.target.files?.[0])}
+                />
+              </label>
+              <span className="flex min-w-0 items-center gap-2 text-[13px] text-slate-500">
+                {fichier ? (
+                  <>
+                    <FileText size={16} className="shrink-0 text-brand-700" />
+                    <span className="truncate font-medium text-slate-700">{fichier.name}</span>
+                    <span className="shrink-0 text-slate-400">
+                      ({Math.max(1, Math.round(fichier.size / 1024))} Ko)
+                    </span>
+                  </>
+                ) : (
+                  'Aucun fichier sélectionné'
+                )}
+              </span>
+            </div>
+
+            {/* Données attendues du dossier (référence de comparaison pour l'IA) */}
+            <div className="grid grid-cols-1 gap-x-4 gap-y-4 pt-1 sm:grid-cols-2">
+              <div>
+                <label htmlFor="tuteur-attendu" className={labelCls}>
+                  Nom du tuteur (dossier)
+                </label>
+                <input
+                  id="tuteur-attendu"
+                  value={tuteur}
+                  onChange={(e) => setTuteur(e.target.value)}
+                  placeholder="Ex. Jean Dupont"
+                  className={`${inputCls} mt-1.5`}
+                />
+              </div>
+              <div>
+                <label htmlFor="enfant-attendu" className={labelCls}>
+                  Nom de l'enfant (dossier)
+                </label>
+                <input
+                  id="enfant-attendu"
+                  value={enfant}
+                  onChange={(e) => setEnfant(e.target.value)}
+                  placeholder="Ex. Lucas Dupont"
+                  className={`${inputCls} mt-1.5`}
+                />
+              </div>
+            </div>
+            <p className="-mt-1 text-[12px] text-slate-500">
+              Pré-rempli pour la démo : l'IA compare le document à ces informations.
+            </p>
+          </div>
+
+          {erreur && (
+            <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700">
+              <TriangleAlert size={16} className="mt-0.5 shrink-0" />
+              <span>{erreur}</span>
+            </div>
+          )}
+
+          {/* Résultat de la pré-validation IA */}
+          {reponse && (
+            <div
+              className={`mt-4 rounded-lg border p-4 ${
+                preValide ? 'border-green-300 bg-green-50' : 'border-amber-300 bg-amber-50'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <BadgePreStatut preStatut={reponse.autorisation.preStatut} />
+                <span className="break-all text-[13px] font-medium text-slate-700">
+                  {reponse.autorisation.nomFichier}
+                </span>
+              </div>
+
+              {resultat ? (
+                <>
+                  <ul className="mt-3 grid gap-2 sm:grid-cols-2">
+                    {ELEMENTS_VERIFIES.map((e) => {
+                      const ok = resultat[e.cle];
+                      return (
+                        <li key={e.cle} className="flex items-center gap-2 text-[13px]">
+                          {ok ? (
+                            <CircleCheck size={16} className="shrink-0 text-green-600" />
+                          ) : (
+                            <X size={16} className="shrink-0 text-red-600" />
+                          )}
+                          <span
+                            className={
+                              ok ? 'text-slate-700' : 'font-semibold text-red-700 line-through decoration-red-300'
+                            }
+                          >
+                            {e.libelle}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {manquants.length > 0 && (
+                    <p className="mt-2.5 text-[13px] font-semibold text-amber-800">
+                      Il manque : {manquants.map((m) => m.libelle.toLowerCase()).join(', ')}.
+                    </p>
+                  )}
+                  <div className="mt-3 rounded-lg border border-slate-200 bg-white px-4 py-3 text-[13px] text-slate-700">
+                    <span className="font-semibold">Analyse de l'IA :</span> {resultat.raison}
+                  </div>
+                </>
+              ) : (
+                <p className="mt-3 flex items-start gap-2 text-[13px] text-amber-800">
+                  <TriangleAlert size={16} className="mt-0.5 shrink-0" />
+                  Aucune couche texte exploitable dans ce PDF (scan ou image) : la pré-validation IA n'a pas pu être
+                  effectuée, le dossier passera en vérification manuelle.
+                </p>
+              )}
+
+              <p className="mt-3 text-[12px] text-slate-500">
+                {reponse.meta.sourceIA === 'ollama' &&
+                  `Pré-validation réalisée par Ollama (modèle ${reponse.meta.modele}).`}
+                {reponse.meta.sourceIA === 'demo-fallback' &&
+                  'Ollama indisponible : résultat de démonstration (DEMO_FALLBACK=true).'}
+                {reponse.meta.sourceIA === 'scan-sans-texte' &&
+                  `Texte extrait : ${reponse.meta.caracteresExtraits} caractère(s) — seuil minimum (20) non atteint.`}
+              </p>
+
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                {preValide ? (
+                  <>
+                    <p className="w-full text-[13px] font-medium text-green-800">
+                      Document pré-validé par l'IA — en attente de validation par un membre du bureau.
+                    </p>
+                    <button type="button" onClick={() => void recommencer()} className={boutonSecondaireCls}>
+                      <RotateCcw size={16} />
+                      Nouveau dépôt
+                    </button>
+                  </>
+                ) : envoye ? (
+                  <>
+                    <p className="flex w-full flex-wrap items-center gap-2 text-[13px] font-medium text-slate-700">
+                      Document envoyé au bureau — <BadgeStatut statut="EN_ATTENTE" /> en attente de décision.
+                    </p>
+                    <button type="button" onClick={() => void recommencer()} className={boutonSecondaireCls}>
+                      <RotateCcw size={16} />
+                      Nouveau dépôt
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button type="button" onClick={() => void recommencer()} className={boutonSecondaireCls}>
+                      <RotateCcw size={16} />
+                      Choisir un autre fichier
+                    </button>
+                    <button type="button" onClick={() => setEnvoye(true)} className={boutonNavyPetitCls}>
+                      <Send size={16} />
+                      Envoyer quand même au bureau
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Finaliser l'inscription : 03 si mineur (section 02 = autorisation parentale), sinon 02 */}
+      <section>
+        <SectionHeader numero={numeroFinal} titre="Finaliser l'inscription" />
+        <div className="mt-4 space-y-2.5">
+          <label className="flex cursor-pointer items-start gap-2.5 text-[13px] text-slate-700">
+            <input
+              type="checkbox"
+              checked={rgpd}
+              onChange={(e) => setRgpd(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-brand-900"
+            />
+            J'ai lu la politique de confidentialité sur la collecte de mes données personnelles (RGPD).
+          </label>
+          <label className="flex cursor-pointer items-start gap-2.5 text-[13px] text-slate-700">
+            <input
+              type="checkbox"
+              checked={cgu}
+              onChange={(e) => setCgu(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-brand-900"
+            />
+            J'accepte les conditions d'utilisation d'AssoApp.
+          </label>
+        </div>
+        <button
+          type="button"
+          onClick={() => void envoyer()}
+          disabled={enCours || !rgpd || !cgu || (mineur && !fichier)}
+          className={`${boutonNavyCls} mt-5`}
+        >
+          {enCours ? (
+            <>
+              <LoaderCircle size={18} className="animate-spin" />
+              Analyse du PDF par l'IA en cours…{secondesEcoulees > 0 ? ` ${secondesEcoulees} s` : ''}
+            </>
+          ) : (
+            <>
+              Créer mon compte
+              <ArrowRight size={18} />
+            </>
+          )}
+        </button>
+        <p className="mt-2 text-center text-[12px] text-slate-500">
+          {mineur
+            ? "PDF uniquement — 5 Mo maximum. Obligatoire pour un mineur : l'autorisation est pré-validée par l'IA (Ollama) avant envoi au bureau."
+            : "Aucun document requis pour un adhérent majeur."}
+        </p>
+        {noteInfo && (
+          <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-center text-[13px] text-slate-700">
+            {noteInfo}
+          </p>
+        )}
+      </section>
+    </>
+  );
+}
+
+==================== frontend/src/features/autorisation-parentale/components/Badges.tsx ====================
+import { CircleCheck, CircleX, Clock, TriangleAlert } from 'lucide-react';
+import { LIBELLES_PRE_STATUT, LIBELLES_STATUT, type PreStatutIA, type StatutDemande } from '../types';
+
+export function BadgePreStatut({ preStatut }: { preStatut: PreStatutIA }) {
+  const preValide = preStatut === 'PRE_VALIDE';
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
+        preValide ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'
+      }`}
+    >
+      {preValide ? <CircleCheck size={14} /> : <TriangleAlert size={14} />}
+      {LIBELLES_PRE_STATUT[preStatut]}
+    </span>
+  );
+}
+
+export function BadgeStatut({ statut }: { statut: StatutDemande }) {
+  const classe =
+    statut === 'VALIDEE'
+      ? 'bg-green-100 text-green-800'
+      : statut === 'REFUSEE'
+        ? 'bg-red-100 text-red-800'
+        : 'bg-slate-100 text-slate-700';
+  const Icone = statut === 'VALIDEE' ? CircleCheck : statut === 'REFUSEE' ? CircleX : Clock;
+  return (
+    <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${classe}`}>
+      <Icone size={14} />
+      {LIBELLES_STATUT[statut]}
+    </span>
+  );
+}
+
+==================== frontend/src/features/autorisation-parentale/components/SectionHeader.tsx ====================
+// En-tête de section numéroté, identique aux maquettes Figma (pastille bleu clair + titre gras).
+// `obligatoire` affiche une petite pastille ambre (cas mineur : autorisation parentale requise).
+export default function SectionHeader({
+  numero,
+  titre,
+  sousTitre,
+  obligatoire = false,
+}: {
+  numero: string;
+  titre: string;
+  sousTitre?: string;
+  obligatoire?: boolean;
+}) {
+  return (
+    <div className="mt-9">
+      <div className="flex items-center gap-2.5">
+        <span className="flex h-7 w-7 items-center justify-center rounded-md bg-brand-100 text-[13px] font-bold text-brand-700">
+          {numero}
+        </span>
+        <h2 className="text-[15px] font-bold text-slate-900">{titre}</h2>
+        {obligatoire && (
+          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+            Obligatoire
+          </span>
+        )}
+      </div>
+      {sousTitre && <p className="mt-2 text-[13px] text-slate-600">{sousTitre}</p>}
+    </div>
+  );
+}
+
+==================== frontend/src/features/autorisation-parentale/components/SectionInfosGenerales.tsx ====================
+import { useState, type ReactNode } from 'react';
+import { ChevronDown, Eye, EyeOff, Lock, Mail } from 'lucide-react';
+import SectionHeader from './SectionHeader';
+import { inputCls, labelCls } from './styles';
+import { formaterDateJJMMAAAA } from '../utils';
+
+interface Props {
+  dateNaissance: string;
+  onDateNaissanceChange: (v: string) => void;
+  age: number | null;
+}
+
+// Réplique de la section « 01 Informations générales » des maquettes Figma.
+// La date de naissance est contrôlée par la page : elle détermine si l'adhérent est mineur
+// (et donc si la section « Autorisation parentale » doit apparaître).
+export default function SectionInfosGenerales({ dateNaissance, onDateNaissanceChange, age }: Props) {
+  const [mdp, setMdp] = useState('');
+  const [confirmMdp, setConfirmMdp] = useState('');
+  const [voirMdp, setVoirMdp] = useState(false);
+  const [voirConfirm, setVoirConfirm] = useState(false);
+
+  const force = mdp.length === 0 ? 0 : mdp.length < 6 ? 1 : mdp.length < 10 ? 2 : 3;
+  const libelleRobustesse = ['en attente de saisie', 'faible', 'moyenne', 'forte'][force] ?? 'en attente de saisie';
+
+  return (
+    <section>
+      <SectionHeader numero="01" titre="Informations générales" />
+      <div className="mt-4 grid grid-cols-1 gap-x-4 gap-y-4 sm:grid-cols-2">
+        <Champ label="Prénom *">
+          <input className={inputCls} placeholder="Votre prénom" autoComplete="given-name" />
+        </Champ>
+        <Champ label="Nom *">
+          <input className={inputCls} placeholder="Votre nom" autoComplete="family-name" />
+        </Champ>
+        <Champ label="Numéro de téléphone">
+          <input className={inputCls} placeholder="06 12 34 56 78" inputMode="tel" autoComplete="tel" />
+        </Champ>
+        <Champ
+          label="Date de naissance *"
+          indice={
+            age !== null ? (
+              age < 18 ? (
+                <p className="mt-1.5 text-[12px] font-medium text-amber-700">
+                  Moins de 18 ans : l'autorisation parentale ci-dessous est obligatoire.
+                </p>
+              ) : (
+                <p className="mt-1.5 text-[12px] text-slate-500">
+                  Majeur ({age} ans) : aucune autorisation parentale requise.
+                </p>
+              )
+            ) : dateNaissance.length === 10 ? (
+              <p className="mt-1.5 text-[12px] font-medium text-red-600">Date invalide.</p>
+            ) : undefined
+          }
+        >
+          <input
+            className={inputCls}
+            placeholder="JJ/MM/AAAA"
+            inputMode="numeric"
+            value={dateNaissance}
+            onChange={(e) => onDateNaissanceChange(formaterDateJJMMAAAA(e.target.value))}
+            aria-describedby="indice-date-naissance"
+          />
+        </Champ>
+        <Champ label="Statut social">
+          <div className="relative">
+            <select className={`${inputCls} appearance-none pr-9 text-slate-500`} defaultValue="">
+              <option value="" disabled>
+                Choisir votre statut social
+              </option>
+              <option>Étudiant</option>
+              <option>Salarié</option>
+              <option>Sans emploi</option>
+              <option>Autre</option>
+            </select>
+            <ChevronDown size={16} className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-slate-900" />
+          </div>
+        </Champ>
+        <Champ label="Adresse e-mail *">
+          <div className="relative">
+            <Mail size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#655D74]" />
+            <input className={`${inputCls} pl-10`} placeholder="vous@exemple.fr" type="email" autoComplete="email" />
+          </div>
+        </Champ>
+        <Champ label="Mot de passe*">
+          <div className="relative">
+            <Lock size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#655D74]" />
+            <input
+              className={`${inputCls} pl-10 pr-10`}
+              placeholder="Votre mot de passe"
+              type={voirMdp ? 'text' : 'password'}
+              value={mdp}
+              onChange={(e) => setMdp(e.target.value)}
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              onClick={() => setVoirMdp((v) => !v)}
+              aria-label={voirMdp ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#655D74] transition-colors hover:text-slate-900"
+            >
+              {voirMdp ? <EyeOff size={18} /> : <Eye size={18} />}
+            </button>
+          </div>
+        </Champ>
+        <Champ label="Confirmer mot de passe*">
+          <div className="relative">
+            <Lock size={18} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#655D74]" />
+            <input
+              className={`${inputCls} pl-10 pr-10`}
+              placeholder="Votre mot de passe"
+              type={voirConfirm ? 'text' : 'password'}
+              value={confirmMdp}
+              onChange={(e) => setConfirmMdp(e.target.value)}
+              autoComplete="new-password"
+            />
+            <button
+              type="button"
+              onClick={() => setVoirConfirm((v) => !v)}
+              aria-label={voirConfirm ? 'Masquer le mot de passe' : 'Afficher le mot de passe'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-[#655D74] transition-colors hover:text-slate-900"
+            >
+              {voirConfirm ? <EyeOff size={18} /> : <Eye size={18} />}
+            </button>
+          </div>
+        </Champ>
+      </div>
+      <div className="mt-2 max-w-[300px]">
+        <div className="flex gap-1">
+          {[0, 1, 2].map((i) => (
+            <span key={i} className={`h-[5px] flex-1 rounded-full ${i < force ? 'bg-violet-300' : 'bg-slate-200'}`} />
+          ))}
+        </div>
+        <p className="mt-1.5 text-[12px] text-slate-500">Robustesse : {libelleRobustesse}</p>
+      </div>
+    </section>
+  );
+}
+
+function Champ({ label, children, indice }: { label: string; children: ReactNode; indice?: ReactNode }) {
+  return (
+    <div>
+      <label className={labelCls}>{label}</label>
+      <div className="mt-1.5">{children}</div>
+      {indice}
+    </div>
+  );
+}
+
+==================== frontend/src/features/autorisation-parentale/components/styles.ts ====================
+// Classes Tailwind communes, calibrées sur les écrans Figma (figma/Création de compte.png).
+
+export const inputCls =
+  'h-[42px] w-full rounded-lg border border-slate-300 bg-white px-3 text-[14px] text-slate-900 placeholder:text-slate-400 focus:border-brand-600 focus:outline-none focus:ring-2 focus:ring-brand-100';
+
+export const labelCls = 'block text-[13px] font-semibold text-slate-900';
+
+// Bouton bleu clair (ex. « Télécharger le PDF », « Choisir un fichier » sur les maquettes).
+export const boutonClairCls =
+  'inline-flex shrink-0 items-center gap-2 rounded-md bg-brand-100 px-3 py-2 text-[13px] font-semibold text-brand-700 transition-colors hover:bg-brand-200';
+
+// Bouton bleu clair pleine largeur non cliquable (état « fichier »).
+export const boutonSecondaireCls =
+  'inline-flex items-center gap-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-[13px] font-semibold text-slate-700 transition-colors hover:bg-slate-50';
+
+// Grand bouton primaire bleu nuit (ex. « Créer mon compte → » sur les maquettes).
+export const boutonNavyCls =
+  'flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-brand-900 text-[15px] font-semibold text-white transition-colors hover:bg-brand-800 disabled:cursor-not-allowed disabled:opacity-50';
+
+// Petit bouton primaire bleu nuit (actions du panneau de résultat).
+export const boutonNavyPetitCls =
+  'inline-flex items-center gap-2 rounded-md bg-brand-900 px-3 py-2 text-[13px] font-semibold text-white transition-colors hover:bg-brand-800 disabled:opacity-50';
+
+// Ligne encadrée façon maquette (modèle PDF, sélecteur de fichier).
+export const ligneCls = 'flex items-center gap-3 rounded-lg border border-slate-300 bg-white px-4 py-3';
+
+==================== frontend/src/features/autorisation-parentale/types.ts ====================
+// Contrat de données du module « Autorisation parentale & pré-validation IA ».
+// Maintenir ce fichier synchronisé avec
+// backend/src/features/autorisation-parentale/types.ts (module volontairement autonome).
+
+export type StatutDemande = 'EN_ATTENTE' | 'VALIDEE' | 'REFUSEE';
+
+export type PreStatutIA = 'PRE_VALIDE' | 'A_VERIFIER_MANUELLEMENT';
+
+export interface ResultatPreValidation {
+  tuteurOk: boolean;
+  enfantOk: boolean;
+  dateOk: boolean;
+  lieuOk: boolean;
+  raison: string;
+}
+
+export interface AutorisationParentale {
+  id: number;
+  adhesionId: number;
+  nomFichier: string;
+  dateDepot: string; // horodatage ISO 8601
+  statutValidation: StatutDemande;
+  preStatut: PreStatutIA;
+  resultatIA: ResultatPreValidation | null; // null si scan sans couche texte ou si l'IA a échoué
+}
+
+export type SourceIA = 'ollama' | 'demo-fallback' | 'scan-sans-texte';
+
+export interface MetaUpload {
+  sourceIA: SourceIA;
+  modele: string;
+  caracteresExtraits: number;
+}
+
+export interface ReponseUpload {
+  autorisation: AutorisationParentale;
+  meta: MetaUpload;
+}
+
+export const LIBELLES_STATUT: Record<StatutDemande, string> = {
+  EN_ATTENTE: 'En attente',
+  VALIDEE: 'Validée',
+  REFUSEE: 'Refusée',
+};
+
+export const LIBELLES_PRE_STATUT: Record<PreStatutIA, string> = {
+  PRE_VALIDE: 'Pré-validé IA',
+  A_VERIFIER_MANUELLEMENT: 'À vérifier manuellement',
+};
+
+export const ELEMENTS_VERIFIES: Array<{
+  cle: 'tuteurOk' | 'enfantOk' | 'dateOk' | 'lieuOk';
+  libelle: string;
+}> = [
+  { cle: 'tuteurOk', libelle: 'Nom du tuteur' },
+  { cle: 'enfantOk', libelle: "Nom de l'enfant" },
+  { cle: 'dateOk', libelle: 'Date de signature' },
+  { cle: 'lieuOk', libelle: 'Lieu de signature' },
+];
+
+==================== frontend/src/features/autorisation-parentale/utils.ts ====================
+// Formate la saisie de la date de naissance en JJ/MM/AAAA au fil de la frappe :
+// seuls les chiffres sont conservés et les « / » sont insérés automatiquement.
+export function formaterDateJJMMAAAA(saisie: string): string {
+  const chiffres = saisie.replace(/\D/g, '').slice(0, 8);
+  if (chiffres.length <= 2) return chiffres;
+  if (chiffres.length <= 4) return `${chiffres.slice(0, 2)}/${chiffres.slice(2)}`;
+  return `${chiffres.slice(0, 2)}/${chiffres.slice(2, 4)}/${chiffres.slice(4)}`;
+}
+
+// Calcule l'âge à partir d'une date au format JJ/MM/AAAA.
+// Retourne null si la saisie est incomplète ou invalide.
+export function calculerAgeDepuisJJMMAAAA(s: string): number | null {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s.trim());
+  if (!m) return null;
+  const jour = Number(m[1]);
+  const mois = Number(m[2]);
+  const annee = Number(m[3]);
+  if (annee < 1900 || mois < 1 || mois > 12 || jour < 1 || jour > 31) return null;
+  const maintenant = new Date();
+  const naissance = new Date(annee, mois - 1, jour);
+  if (naissance.getTime() > maintenant.getTime()) return null; // date future
+  let age = maintenant.getFullYear() - annee;
+  const diffMois = maintenant.getMonth() - (mois - 1);
+  if (diffMois < 0 || (diffMois === 0 && maintenant.getDate() < jour)) age -= 1;
+  return age;
+}
+
+==================== frontend/src/main.tsx ====================
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);
+
+==================== frontend/src/vite-env.d.ts ====================
+/// <reference types="vite/client" />

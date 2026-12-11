@@ -1,0 +1,14 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: assoapp-ollama
+    restart: unless-stopped
+    volumes:
+      - ollama_data:/root/.ollama
+    # Tymczasowo tylko na localhost do testu z terminala.
+    # W finalnej wersji usuń sekcję "ports:", żeby port został tylko w sieci wewnętrznej Dockera.
+    ports:
+      - "127.0.0.1:11434:11434"
+
+volumes:
+  ollama_data:

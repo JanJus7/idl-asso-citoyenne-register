@@ -1,0 +1,54 @@
+// Schéma Prisma (PostgreSQL 17/18) — à activer quand la base sera branchée.
+// En attendant (démo autonome), le backend utilise un store 100 % en mémoire :
+// backend/src/features/autorisation-parentale/autorisation.store.ts
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum StatutDemande {
+  EN_ATTENTE
+  VALIDEE
+  REFUSEE
+}
+
+enum PreStatutIA {
+  PRE_VALIDE
+  A_VERIFIER_MANUELLEMENT
+}
+
+model Adhesion {
+  id            Int                   @id @default(autoincrement())
+  nomAdherent   String
+  tuteurAttendu String?
+  enfantAttendu String?
+  lieuAttendu   String?
+  createdAt     DateTime              @default(now())
+  updatedAt     DateTime              @updatedAt
+  autorisations AutorisationParentale[]
+}
+
+model AutorisationParentale {
+  id               Int           @id @default(autoincrement())
+  adhesionId       Int
+  adhesion         Adhesion      @relation(fields: [adhesionId], references: [id])
+  nomFichier       String
+  dateDepot        DateTime      @default(now())
+  statutValidation StatutDemande @default(EN_ATTENTE)
+  preStatut        PreStatutIA
+  // ResultatPreValidation | null — null si scan sans couche texte ou échec de l'IA
+  resultatIA       Json?
+  // Chemin du PDF stocké (S3 / disque) — en démo, le buffer reste en mémoire
+  cheminFichier    String?
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@index([adhesionId])
+  @@index([statutValidation])
+  @@index([preStatut])
+}
