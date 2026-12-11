@@ -1,7 +1,3 @@
-// Contrat de données du module « Autorisation parentale & pré-validation IA ».
-// Maintenir ce fichier synchronisé avec
-// frontend/src/features/autorisation-parentale/types.ts (module volontairement autonome).
-
 export type StatutDemande = 'EN_ATTENTE' | 'VALIDEE' | 'REFUSEE';
 
 export type PreStatutIA = 'PRE_VALIDE' | 'A_VERIFIER_MANUELLEMENT';

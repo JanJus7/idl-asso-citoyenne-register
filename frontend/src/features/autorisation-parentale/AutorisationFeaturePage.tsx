@@ -9,7 +9,7 @@ export default function AutorisationFeaturePage() {
   const [dateNaissance, setDateNaissance] = useState('');
 
   const age = calculerAgeDepuisJJMMAAAA(dateNaissance);
-  const estMineur = age !== null && age < 18;
+  const estMineur = age !== null && age < 16;
   const numeroFinal = estMineur ? '03' : '02';
   const nomCompletEnfant = [prenom.trim(), nom.trim()].filter(Boolean).join(' ');
 

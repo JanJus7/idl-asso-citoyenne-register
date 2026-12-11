@@ -1,8 +1,5 @@
 import type { AutorisationParentale } from './types.js';
 
-// Stockage 100 % en mémoire (démo) : aucune base, aucun fichier sur disque.
-// Pour la production, remplacer par Prisma (voir backend/prisma/schema.prisma).
-
 let seq = 0;
 const enregistrements = new Map<number, AutorisationParentale>();
 

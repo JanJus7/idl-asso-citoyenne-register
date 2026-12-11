@@ -79,7 +79,6 @@ backend/src/features/autorisation-parentale/
   autorisation.routes.ts          # POST /upload, GET /modele, DELETE /:id
   templateAutorisation.ts         # modèle PDF A4 généré par pdf-lib (champs AcroForm remplissables) :
                                   #   genererModeleAutorisationBytes() -> sert au bouton « Télécharger le PDF » ;
-                                  #   generateAutorisationTemplate(path) -> écrit le PDF sur disque (CLI)
 backend/src/server.ts             # point d'entrée Express
 backend/prisma/schema.prisma      # modèles Prisma (PostgreSQL) pour la production
 ```

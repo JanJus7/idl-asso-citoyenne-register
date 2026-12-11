@@ -1,5 +1,3 @@
-// En-tête de section numéroté, identique aux maquettes Figma (pastille bleu clair + titre gras).
-// `obligatoire` affiche une petite pastille ambre (cas mineur : autorisation parentale requise).
 export default function SectionHeader({
   numero,
   titre,

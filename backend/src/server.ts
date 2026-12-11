@@ -26,8 +26,6 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 export default app;
 
-// N'écoute que si le fichier est exécuté directement (node dist/server.js / tsx src/server.ts),
-// ce qui permet de l'importer dans des tests sans ouvrir de port.
 const estPrincipal = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (estPrincipal) {

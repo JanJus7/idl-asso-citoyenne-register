@@ -102,15 +102,6 @@ async function construireDocumentModele(): Promise<PDFDocument> {
   return pdfDoc;
 }
 
-// Variante « fichier » (CLI / génération hors ligne) : écrit le PDF sur disque.
-export async function generateAutorisationTemplate(outputPath: string): Promise<void> {
-  const pdfDoc = await construireDocumentModele();
-  const pdfBytes = await pdfDoc.save();
-  fs.writeFileSync(outputPath, pdfBytes);
-}
-
-// Variante « API » : renvoie les octets du modèle (utilisée par GET /api/autorisations/modele,
-// servi directement au navigateur via le bouton « Télécharger le PDF »).
 export async function genererModeleAutorisationBytes(): Promise<Uint8Array> {
   const pdfDoc = await construireDocumentModele();
   return pdfDoc.save();

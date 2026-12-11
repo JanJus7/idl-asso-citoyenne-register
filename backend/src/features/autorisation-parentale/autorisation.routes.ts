@@ -49,34 +49,34 @@ const LIBELLES_CHAMPS: Record<string, string> = {
 
 const CIVILITES = new Set(['m', 'mr', 'mme', 'mlle', 'dr']);
 
-const MOTS_INVALIDES = new Set([
-  'non',
-  'no',
-  'nope',
-  'oui',
-  'yes',
-  'rien',
-  'aucun',
-  'aucune',
-  'neant',
-  'nul',
-  'null',
-  'none',
-  'na',
-  'inconnu',
-  'inconnue',
-  'vide',
-  'sans',
-  'test',
-  'demo',
-  'exemple',
-  'xxx',
-  'abc',
-  'asdf',
-  'azerty',
-  'qwerty',
-  'jsp',
-]);
+// const MOTS_INVALIDES = new Set([
+//   'non',
+//   'no',
+//   'nope',
+//   'oui',
+//   'yes',
+//   'rien',
+//   'aucun',
+//   'aucune',
+//   'neant',
+//   'nul',
+//   'null',
+//   'none',
+//   'na',
+//   'inconnu',
+//   'inconnue',
+//   'vide',
+//   'sans',
+//   'test',
+//   'demo',
+//   'exemple',
+//   'xxx',
+//   'abc',
+//   'asdf',
+//   'azerty',
+//   'qwerty',
+//   'jsp',
+// ]);
 
 const MOIS_FR: Record<string, number> = {
   janvier: 1,
@@ -124,7 +124,6 @@ function normaliser(s: string): string {
     .trim();
 }
 
-// Dopuszcza jednoliterowe nazwiska (np. "O", "Y") — wymaga min. 2 członów (imię + nazwisko).
 function tokensNom(s: string): string[] {
   return normaliser(s)
     .split(' ')
@@ -147,7 +146,6 @@ function nomCorrespond(valeurPdf: string, attendu: string): boolean {
   return motsAttendus.length > 0 && motsAttendus.every((t) => motsPdf.has(t));
 }
 
-// Dopuszcza dowolną nazwę zawierającą przynajmniej jedną literę (np. "Y", "Non", "Brest").
 function estLieuValide(valeur: string): boolean {
   return /[a-z]/.test(normaliser(valeur));
 }
@@ -303,8 +301,6 @@ function validerDonneesExtraites(
   extraction: ResultatExtraction,
   attendu: DonneesAttendues,
 ): ResultatPreValidation {
-  // Si le PDF est un formulaire AcroForm sans annotations libres, un champ AcroForm vide reste vide
-  // (empêche toute hallucination du modèle sur un champ non rempli).
   const modeAcroStrict = extraction.nbAcroTotal > 0 && extraction.nbFreeText === 0;
   const tuteur = modeAcroStrict && !extraction.valeursAcro.nom_tuteur ? '' : donneesIA.tuteur;
   const enfant = modeAcroStrict && !extraction.valeursAcro.nom_enfant ? '' : donneesIA.enfant;
